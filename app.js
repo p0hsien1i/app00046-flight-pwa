@@ -3,7 +3,7 @@
   "use strict";
 
   var L = window.LABELS;
-  var APP_VERSION = "0.3.0";
+  var APP_VERSION = "0.3.1";
 
   function $(sel) { return document.querySelector(sel); }
   function esc(s) {
@@ -844,6 +844,20 @@
     return true;
   }
 
+  // decode a connect link (or just its payload) pasted into Settings; null when it is not one.
+  // Needed on iPhone: the Home Screen app has its own storage, so a link opened in Safari never reaches it.
+  function decodeConnect(text) {
+    var m = /connect=([^&\s]+)/.exec(String(text));
+    var payload = m ? m[1] : String(text).trim();
+    try {
+      var raw = decodeURIComponent(escape(atob(decodeURIComponent(payload))));
+      var cut = raw.indexOf("|"); // split at the FIRST "|" only — the token may contain one
+      var url = raw.slice(0, cut), token = raw.slice(cut + 1);
+      if (cut > 0 && token && /^https:\/\//.test(url)) return { backendUrl: url, token: token };
+    } catch (e) { /* not a connect link */ }
+    return null;
+  }
+
   function renderSettings() {
     var s = API.getSettings();
     var mode = API.mode();
@@ -863,7 +877,10 @@
         ? '<p class="help" style="margin-top:12px">' + esc(L.settings.connectHint) + "</p>" +
           '<button class="btn small" id="btn-connectlink">' + esc(L.settings.copyConnectLink) + "</button>" +
           '<div class="msg" id="cl-msg"></div>'
-        : "") +
+        : '<p class="help" style="margin-top:12px">' + esc(L.settings.pasteLinkHint) + "</p>" +
+          field("set-link", L.settings.pasteLink, inp("set-link", "", "https://…#connect=…", "password")) +
+          '<button class="btn small primary" id="btn-pastelink">' + esc(L.settings.pasteConnect) + "</button>" +
+          '<div class="msg" id="pl-msg"></div>') +
       "</div>" +
 
       '<div class="settings-card"><div class="section-label" style="margin-top:0">' + esc(L.settings.dataSection) + "</div>" +
@@ -908,6 +925,19 @@
           m("#be-msg", uploaded ? L.settings.uploadedLocal.replace("{n}", uploaded) : L.common.ok, "ok");
         })
         .catch(function (e) { m("#be-msg", L.settings.testFail + ": " + e.message, "err"); });
+    });
+
+    if ($("#btn-pastelink")) $("#btn-pastelink").addEventListener("click", function () {
+      var cfg = decodeConnect($("#set-link").value);
+      if (!cfg) { m("#pl-msg", L.settings.pasteBad, "err"); return; }
+      API.saveSettings(cfg);
+      m("#pl-msg", L.common.loading);
+      API.connectAndMerge() // uploads this device's own flights first, never overwrites the Sheet
+        .then(function (uploaded) {
+          renderSettings(); // rebuilds the DOM — write the outcome message afterwards
+          m("#be-msg", uploaded ? L.settings.uploadedLocal.replace("{n}", uploaded) : L.common.ok, "ok");
+        })
+        .catch(function (e) { m("#pl-msg", L.settings.testFail + ": " + e.message, "err"); });
     });
 
     if ($("#btn-connectlink")) $("#btn-connectlink").addEventListener("click", function () {
