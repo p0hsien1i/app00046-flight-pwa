@@ -3,7 +3,7 @@
   "use strict";
 
   var L = window.LABELS;
-  var APP_VERSION = "0.3.1";
+  var APP_VERSION = "0.4.0";
 
   function $(sel) { return document.querySelector(sel); }
   function esc(s) {
@@ -214,8 +214,15 @@
     }
 
     var html = "";
+    // iPhone/iPad Safari, already connected: offer the Home Screen install that connects by itself
+    if (canOfferInstall() && !connectPayload(location.hash) && !sessGet(INSTALL_HINT_KEY)) {
+      html += '<div class="settings-card" id="install-banner"><p class="help" style="margin-top:0">' +
+        esc(L.settings.installHint) + "</p>" +
+        '<button class="btn small primary" id="btn-install-banner">' + esc(L.settings.installBtn) + "</button> " +
+        '<button class="btn small" id="btn-install-dismiss">' + esc(L.settings.installDismiss) + "</button></div>";
+    }
     if (!flights.length) {
-      html = '<div class="empty-state">' + esc(L.trips.empty) + "</div>";
+      html += '<div class="empty-state">' + esc(L.trips.empty) + "</div>";
     } else {
       if (upcoming.length) {
         html += '<div class="section-label">' + esc(L.trips.upcoming) + "</div>";
@@ -235,6 +242,10 @@
     $("#trips-list").innerHTML = html;
     if ($("#btn-togglepast")) $("#btn-togglepast").addEventListener("click", function () {
       showPast = !showPast; renderTrips();
+    });
+    if ($("#btn-install-banner")) $("#btn-install-banner").addEventListener("click", startInstall);
+    if ($("#btn-install-dismiss")) $("#btn-install-dismiss").addEventListener("click", function () {
+      sessSet(INSTALL_HINT_KEY, "1"); renderTrips(); // dismissed for this tab only
     });
 
     if (expandedId) {
@@ -825,24 +836,187 @@
     return location.origin + location.pathname + "#connect=" + encodeURIComponent(payload);
   }
 
+  // ----- pure helpers: every input is passed in, so the tests can override it -----
+
+  // iPhone / iPad (iPadOS reports itself as a Mac with a touch screen)
+  function isIos(nav) {
+    var ua = String((nav && nav.userAgent) || "");
+    return /iPhone|iPad|iPod/.test(ua) || (!!nav && nav.platform === "MacIntel" && nav.maxTouchPoints > 1);
+  }
+
+  // Safari itself — not Chrome/Firefox/Edge for iOS, and not an app's built-in browser where it can be told apart
+  function isIosSafari(nav) {
+    var ua = String((nav && nav.userAgent) || "");
+    return isIos(nav) && /Safari\//.test(ua) &&
+      !/CriOS|FxiOS|EdgiOS|OPiOS|OPT\/|GSA\/|DuckDuckGo|Line\/|FBAN|FBAV|FB_IAB|Instagram|MicroMessenger/.test(ua);
+  }
+
+  // launched from the Home Screen icon (on iOS: its own storage, separate from Safari's)
+  function isStandalone(nav, win) {
+    if (nav && nav.standalone === true) return true;
+    try { return !!(win && win.matchMedia && win.matchMedia("(display-mode: standalone)").matches); }
+    catch (e) { return false; }
+  }
+
+  // the still-encoded connect data carried by a URL hash, or null when there is none
+  function connectPayload(hash) {
+    var m = /[#&]connect=([^&]+)/.exec(String(hash || ""));
+    return m ? m[1] : null;
+  }
+
+  // connect data → { backendUrl, token }; null when malformed
+  function parseConnect(payload) {
+    try {
+      var raw = decodeURIComponent(escape(atob(decodeURIComponent(payload))));
+      var cut = raw.indexOf("|"); // split at the FIRST "|" only — the token may contain one
+      var url = raw.slice(0, cut), token = raw.slice(cut + 1);
+      if (cut > 0 && token) return { backendUrl: url, token: token };
+    } catch (e) { /* malformed link — ignore */ }
+    return null;
+  }
+
+  // which of the three cases a page with connect data in its URL is:
+  //   "homescreen" — iPhone/iPad Home Screen app (the icon's start URL carries the data on EVERY launch)
+  //   "install"    — iPhone/iPad Safari tab: keep the URL so "Add to Home Screen" stores it in the icon
+  //   "browser"    — everything else (desktop, Android, installed Android app): as before 0.4.0
+  function connectCase(nav, win) {
+    if (isIos(nav) && isStandalone(nav, win)) return "homescreen";
+    if (isIosSafari(nav)) return "install";
+    return "browser";
+  }
+
+  // ----- connect link handling -----
+
+  var INSTALL_MS = 5 * 60 * 1000;                // longest the token may stay in Safari's address bar
+  var INSTALL_UNTIL_KEY = "f46_install_until";   // sessionStorage: deadline (a timestamp, nothing secret) — survives a reload
+  var INSTALL_HINT_KEY = "f46_install_hint_off"; // sessionStorage: trips-page install offer dismissed in this tab
+  var installTimer = null, installUntil = 0;
+
+  function sessGet(k) { try { return window.sessionStorage.getItem(k); } catch (e) { return null; } }
+  function sessSet(k, v) {
+    try { if (v == null) window.sessionStorage.removeItem(k); else window.sessionStorage.setItem(k, v); }
+    catch (e) { /* storage unavailable — fall back to this page's memory only */ }
+  }
+
+  // index.html leaves the manifest out when the URL carries connect data; put it back once the URL is clean
+  function ensureManifest() {
+    if (document.querySelector('link[rel="manifest"]')) return;
+    var l = document.createElement("link");
+    l.rel = "manifest"; l.href = "manifest.webmanifest";
+    document.head.appendChild(l);
+  }
+  function dropManifest() {
+    var l = document.querySelector('link[rel="manifest"]');
+    if (l && l.parentNode) l.parentNode.removeChild(l);
+  }
+
+  // strip the token from the URL bar (and the ?setup=1 the install button adds)
+  function clearConnectUrl() {
+    var q = location.search === "?setup=1" ? "" : location.search;
+    history.replaceState(null, "", location.pathname + q + "#/trips");
+    ensureManifest();
+  }
+
   // opening a connect link saves the backend on this device, then strips the token from the URL bar.
   // Checked on boot AND on hashchange (tapping the link while the app is already open in that tab
   // is a same-page navigation — no reload). Returns true when the hash was a connect link.
   function applyConnectLink() {
-    var m = /[#&]connect=([^&]+)/.exec(location.hash);
-    if (!m) return false;
-    try {
-      var raw = decodeURIComponent(escape(atob(decodeURIComponent(m[1]))));
-      var cut = raw.indexOf("|"); // split at the FIRST "|" only — the token may contain one
-      var url = raw.slice(0, cut), token = raw.slice(cut + 1);
-      if (cut > 0 && token) {
-        API.saveSettings({ backendUrl: url, token: token });
+    var payload = connectPayload(location.hash);
+    if (!payload) {
+      if (installTimer) { closeInstallCard(); ensureManifest(); } // navigated away mid-install: token already gone
+      return false;
+    }
+    var cfg = parseConnect(payload);
+    var kase = connectCase(navigator, window);
+    if (kase === "install" && cfg) {
+      var cur = API.getSettings() || {};
+      if (cur.backendUrl !== cfg.backendUrl || cur.token !== cfg.token) {
+        API.saveSettings(cfg);
         API.connectAndMerge().catch(function () {});
       }
-    } catch (e) { /* malformed link — ignore */ }
-    history.replaceState(null, "", location.pathname + location.search + "#/trips");
+      beginInstall(); // the URL stays until Done / five minutes — it is what the new icon will start from
+      return true;
+    }
+    // Home Screen app: only a device that is not connected yet takes the icon's data — otherwise a token
+    // changed later in Settings would be put back to the old one on every launch
+    if (cfg && (kase !== "homescreen" || API.mode() !== "backend")) {
+      API.saveSettings(cfg);
+      API.connectAndMerge().catch(function () {});
+    }
+    if (installTimer) closeInstallCard();
+    clearConnectUrl();
     return true;
   }
+
+  // ----- iPhone/iPad: Home Screen icon that connects by itself -----
+
+  // the offer is only useful in Safari on an iPhone/iPad that is already connected
+  function canOfferInstall() {
+    return API.mode() === "backend" && isIosSafari(navigator) && !isStandalone(navigator, window);
+  }
+
+  // a real page load (the ?setup=1 makes it one, not a same-page hash change): that load has no manifest
+  function startInstall() {
+    var s = API.getSettings() || {};
+    if (!s.backendUrl || !s.token) return;
+    sessSet(INSTALL_UNTIL_KEY, null); // a deliberate start gets a fresh five minutes
+    location.assign(connectLink(s).replace("#connect=", "?setup=1#connect="));
+  }
+
+  function beginInstall() {
+    var now = Date.now();
+    installUntil = Number(sessGet(INSTALL_UNTIL_KEY)) || 0;
+    if (!installUntil) { installUntil = now + INSTALL_MS; sessSet(INSTALL_UNTIL_KEY, String(installUntil)); }
+    if (now >= installUntil) { finishInstall(); return; } // e.g. a tab restored after the time ran out
+    dropManifest(); // only matters when we got here by a same-page hash change
+    showInstallCard();
+    if (installTimer) clearTimeout(installTimer);
+    installTimer = setTimeout(finishInstall, installUntil - now);
+  }
+
+  function showInstallCard() {
+    if ($("#install-card")) return;
+    var S = L.settings;
+    var card = document.createElement("div");
+    card.id = "install-card";
+    // full-screen on purpose: tapping a tab underneath would change the URL the icon is about to store
+    card.setAttribute("style", "position:fixed;top:0;right:0;bottom:0;left:0;z-index:1000;overflow:auto;" +
+      "background:var(--bg);padding:calc(env(safe-area-inset-top) + 20px) 16px 24px");
+    card.innerHTML =
+      '<div class="settings-card"><div class="section-label" style="margin-top:0">' + esc(S.installTitle) + "</div>" +
+      "<p>" + esc(S.installIntro) + "</p>" +
+      '<ol style="margin:12px 0 12px 22px">' +
+      S.installSteps.map(function (t) { return '<li style="margin-bottom:6px">' + esc(t) + "</li>"; }).join("") + "</ol>" +
+      '<p class="help">' + esc(S.installSafariNote) + "</p>" +
+      '<p class="help">' + esc(S.installPrivacyNote) + "</p>" +
+      '<p class="help">' + esc(S.installOldIconNote) + "</p>" +
+      '<button class="btn primary" id="install-done">' + esc(S.installDone) + "</button></div>";
+    document.body.appendChild(card);
+    $("#install-done").addEventListener("click", finishInstall);
+  }
+
+  function closeInstallCard() {
+    if (installTimer) { clearTimeout(installTimer); installTimer = null; }
+    installUntil = 0;
+    sessSet(INSTALL_UNTIL_KEY, null);
+    var card = $("#install-card");
+    if (card && card.parentNode) card.parentNode.removeChild(card);
+  }
+
+  // "Done" or time up: the token leaves the address bar
+  function finishInstall() {
+    closeInstallCard();
+    if (connectPayload(location.hash)) clearConnectUrl(); else ensureManifest();
+    sessSet(INSTALL_HINT_KEY, "1"); // just did it — no need to offer it again in this tab
+    render();
+  }
+
+  // timers can be held back while Safari is in the background — re-check the deadline on return
+  function checkInstallDeadline() {
+    if (installTimer && Date.now() >= installUntil) finishInstall();
+  }
+  document.addEventListener("visibilitychange", checkInstallDeadline);
+  window.addEventListener("pageshow", checkInstallDeadline);
 
   // decode a connect link (or just its payload) pasted into Settings; null when it is not one.
   // Needed on iPhone: the Home Screen app has its own storage, so a link opened in Safari never reaches it.
@@ -857,6 +1031,12 @@
     } catch (e) { /* not a connect link */ }
     return null;
   }
+
+  // the pure helpers, reachable from the Node tests (functions only — no data)
+  window.F46_PURE = {
+    isIos: isIos, isIosSafari: isIosSafari, isStandalone: isStandalone, connectPayload: connectPayload,
+    parseConnect: parseConnect, connectCase: connectCase, decodeConnect: decodeConnect,
+  };
 
   function renderSettings() {
     var s = API.getSettings();
@@ -876,7 +1056,11 @@
       (mode === "backend"
         ? '<p class="help" style="margin-top:12px">' + esc(L.settings.connectHint) + "</p>" +
           '<button class="btn small" id="btn-connectlink">' + esc(L.settings.copyConnectLink) + "</button>" +
-          '<div class="msg" id="cl-msg"></div>'
+          '<div class="msg" id="cl-msg"></div>' +
+          (canOfferInstall()
+            ? '<p class="help" style="margin-top:12px">' + esc(L.settings.installHint) + "</p>" +
+              '<button class="btn small primary" id="btn-install">' + esc(L.settings.installBtn) + "</button>"
+            : "")
         : '<p class="help" style="margin-top:12px">' + esc(L.settings.pasteLinkHint) + "</p>" +
           field("set-link", L.settings.pasteLink, inp("set-link", "", "https://…#connect=…", "password")) +
           '<button class="btn small primary" id="btn-pastelink">' + esc(L.settings.pasteConnect) + "</button>" +
@@ -949,6 +1133,8 @@
         window.prompt(L.settings.copyConnectLink, link); // old browsers: let the user copy by hand
       }
     });
+
+    if ($("#btn-install")) $("#btn-install").addEventListener("click", startInstall);
 
     $("#btn-exportall").addEventListener("click", function () {
       window.ICS.exportAll(API.flights());

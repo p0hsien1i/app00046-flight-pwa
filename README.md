@@ -25,9 +25,9 @@ sync, flight stats with a world map, and Telegram reminders.
 
 ### 1. GitHub Pages (front end)
 
-1. Create a public repo (e.g. `app00046-flight-pwa`), push this folder.
+1. Create a public repo (e.g. `flight-in-the-air`), push this folder.
 2. Repo **Settings → Pages → Source: Deploy from a branch → `main` / root**.
-3. Your app URL: `https://<user>.github.io/app00046-flight-pwa/`.
+3. Your app URL: `https://<user>.github.io/flight-in-the-air/`.
 
 ### 2. Google Sheet + Apps Script (back end)
 
